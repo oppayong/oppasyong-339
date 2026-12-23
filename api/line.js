@@ -1,5 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
-import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
 
 const TZ = 'Asia/Taipei';
 const ACTIVITY_SCORES = {
@@ -24,17 +23,7 @@ function sign(value) {
   const key = process.env.LINE_ACTION_SECRET || process.env.LINE_CHANNEL_SECRET || process.env.LINE_ACCESS_TOKEN;
   return createHmac('sha256', key).update(value).digest('base64url').slice(0, 32);
 }
-function signedAction(payload) {
-  const data = deflateRawSync(Buffer.from(JSON.stringify(payload))).toString('base64url');
-  return { data, sig: sign(data) };
-}
-function verifyAction(data, signature) {
-  if (!data || !signature) return null;
-  const expected = Buffer.from(sign(data));
-  const actual = Buffer.from(signature);
-  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
-  try { return JSON.parse(inflateRawSync(Buffer.from(data, 'base64url')).toString('utf8')); } catch { return null; }
-}
+
 async function sendLine(path, payload) {
   const token = (process.env.LINE_ACCESS_TOKEN || process.env.LINE_CHANNEL_ACCESS_TOKEN || '').trim();
   if (!token) {
@@ -64,24 +53,13 @@ function lineReply(replyToken, messages) {
 }
 
 function textMessage(text) { return { type: 'text', text: String(text).slice(0, 5000) }; }
-function confirmCard(activity) {
-  const action = signedAction({ ...activity, exp: Date.now() + 10 * 60 * 1000 });
-  const data = `a=schedule_confirm&d=${action.data}&s=${action.sig}`;
-  if (data.length > 300) return textMessage('行程內容太長，請縮短備註後再傳一次。');
-  return {
-    type: 'template', altText: `確認建立 ${activity.client_name} 的 339 行程`,
-    template: {
-      type: 'confirm',
-      text: `請確認新增 339 行程：\n${activity.activity_date} ${activity.start_time}\n${activity.activity_type}｜${activity.client_name}\n${activity.duration} 小時${activity.notes ? `\n備註：${activity.notes}` : ''}`.slice(0, 400),
-      actions: [
-        { type: 'postback', label: '確認建立', data, displayText: '確認建立這筆 339 行程' },
-        { type: 'message', label: '取消', text: '取消本次行程建立' }
-      ]
-    }
-  };
-}
+
+const visits = /拜訪|拜會|走訪|見面|碰面/;
 function parseSchedule(input) {
-  let text = input.replace(/^(?:請)?(?:幫我)?(?:新增|建立|安排|排)行程[：:\s]*/i, '').trim();
+  let text=input.normalize('NFKC').trim().replace(/^(?:請)?(?:幫我)?(?:新增|建立|安排|排)行程[:\s]*/,'');
+  const noteMatch=text.match(/(?:備註|說明|內容)\s*:?\s*([\s\S]+)$/);
+  const notes=noteMatch?.[1].trim() || '';
+  if(noteMatch)text=text.slice(0,noteMatch.index);
   const today = taipeiDate();
   let activityDate = null;
   let match;
@@ -113,62 +91,174 @@ function parseSchedule(input) {
   const durationMatch = text.match(/([1-4一二三四兩])\s*(?:小時|hr|hours?)/i);
   if (durationMatch) { const map = { '一': 1, '二': 2, '兩': 2, '三': 3, '四': 4 }; duration = Number(durationMatch[1]) || map[durationMatch[1]]; text = text.replace(durationMatch[0], ' '); }
   let startTime = null;
-  const chineseTimeMatch = text.match(/(上午|早上|下午|晚上)?\s*(十二|十一|十|一|二|三|四|五|六|七|八|九)點(半)?/);
-  if (chineseTimeMatch) {
-    const map = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10, '十一': 11, '十二': 12 };
-    let hour = map[chineseTimeMatch[2]]; const minute = chineseTimeMatch[3] ? 30 : 0; const period = chineseTimeMatch[1];
-    if ((period === '下午' || period === '晚上') && hour < 12) hour += 12;
-    if ((period === '上午' || period === '早上') && hour === 12) hour = 0;
-    startTime = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
-    text = text.replace(chineseTimeMatch[0], ' ');
-  } else {
-    const timeMatch = text.match(/(上午|早上|下午|晚上)?\s*(\d{1,2})(?::(\d{2})|點半|點)?/);
-    if (timeMatch) {
-      let hour = Number(timeMatch[2]);
-      const minute = timeMatch[3] ? Number(timeMatch[3]) : (timeMatch[0].includes('半') ? 30 : 0);
-      const period = timeMatch[1];
-      if ((period === '下午' || period === '晚上') && hour < 12) hour += 12;
-      if ((period === '上午' || period === '早上') && hour === 12) hour = 0;
-      if (hour >= 0 && hour <= 23 && minute <= 59) startTime = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
-      text = text.replace(timeMatch[0], ' ');
-    }
+  const clock=text.match(/(上午|早上|中午|正午|下午|傍晚|晚上)?\s*(?<!\d)(\d{1,2}|十二|十一|十|[一二兩三四五六七八九])(?:[:](\d{2})|[點時](半|\d{1,2}分?)?整?|(?=\s|$)(?<!\D))/);
+  if(clock){
+    const [,period,value,colon,minute]=clock;
+    const numbers={一:1,二:2,兩:2,三:3,四:4,五:5,六:6,七:7,八:8,九:9,十:10,十一:11,十二:12};
+    let hour=numbers[value]??Number(value);
+    const min=minute==='半'?30:parseInt(colon||minute||'0',10);
+    if(/下午|傍晚|晚上/.test(period)&&hour<12)hour+=12;
+    if(/中午|正午/.test(period)&&hour>=1&&hour<=2)hour+=12;
+    if(/上午|早上|晚上/.test(period)&&hour===12)hour=0;
+    if(hour<=23&&min<=59)startTime=String(hour).padStart(2,'0')+':'+String(min).padStart(2,'0');
+    text=text.replace(clock[0],' ');
   }
-
-  let activityType = ACTIVITY_TYPES.find(type => text.includes(type)) || null;
-  if (activityType) text = text.replace(activityType, ' ');
-  const noteMatch = text.match(/(?:備註|說明|內容)[：:]\s*(.+)$/);
-  const notes = noteMatch ? noteMatch[1].trim() : '';
-  if (noteMatch) text = text.slice(0, noteMatch.index);
-  const clientName = text.replace(/[，,。.!！?？、；;]+/g, ' ').replace(/(?:請|幫我|安排|新增|建立|排|跟|和|去|拜訪|約)/g, ' ').replace(/\s+/g, ' ').trim();
+  let activityType=ACTIVITY_TYPES.find(type=>text.includes(type)) || null;
+  if(activityType)text=text.replace(activityType,' ');
+  if(visits.test(text)){
+    activityType ||= '拜訪';
+    text=text.replace(visits,' ');
+  }
+  const clientName=text.replace(/[，,。.!！?？、；;]+/g,' ').trim()
+    .replace(/^(?:(?:請|幫我|我|今天|中午|正午|下午|早上|晚上|上午|傍晚|新增|建立|安排|記錄|紀錄|補登|排一下|排|有去|有跟|有和|已經|剛剛|前往|要去|去|跟|與|和|約了|約|要|有(?=\s)|了(?=\s)|會去|會跟|會和)\s*)+/,'')
+    .replace(/^了(?=\S{2,})/,'').replace(/\s+(?:有|有去|見了|了|去|要去|要|有去過)$/,'')
+    .replace(/\s+/g,' ').trim();
   return { activity_date: activityDate, start_time: startTime, duration, activity_type: activityType, client_name: clientName, notes };
 }
-function isScheduleIntent(text) {
-  return /新增行程|建立行程|安排行程|幫我排|幫我安排|排一下|\d{1,2}\s*(?:[:點])\s*\d{0,2}|(?:上午|早上|下午|晚上)?\s*(?:十二|十一|十|[一二三四五六七八九])點/.test(text) && /約訪|面談|簽約|建議書|客戶服務|增員|行程|排|安排/.test(text);
+const labels={activity_date:'日期',start_time:'時間',client_name:'姓名',activity_type:'活動',duration:'時數',notes:'備註'};
+const slots=Array.from({length:16},(_,i)=>String(i+8).padStart(2,'0')+':00');
+const expired='這份選單已失效或已完成。輸入「選單」查看目前進度。';
+function validDate(s){
+  return /^\d{4}-\d{2}-\d{2}$/.test(s)&&Number.isFinite(Date.parse(s))&&addDays(s,0)===s;
 }
-function missingFields(activity) {
-  const missing = [];
-  if (!activity.activity_date) missing.push('日期（例如：明天、9/25）');
-  if (!activity.start_time) missing.push('時間（例如：14:00、下午3點）');
-  if (!activity.client_name) missing.push('客戶或對象姓名');
-  if (!activity.activity_type) missing.push(`活動類型（${ACTIVITY_TYPES.join('、')}）`);
-  return missing;
+function cleanName(s){
+  return s.replace(/^(?:姓名|客戶姓名|名字|對象)[：:\s]*/,'').trim();
 }
-async function findConflicts(supabase, empId, activity) {
-  const lastHour = Number(activity.start_time.slice(0, 2)) + activity.duration - 1;
-  const starts = Array.from({ length: activity.duration }, (_, i) => `${String(Number(activity.start_time.slice(0, 2)) + i).padStart(2, '0')}:00`);
-  const { data, error } = await supabase.from('team_activities').select('start_time, activity_type, client_name').eq('emp_id', empId).eq('activity_date', activity.activity_date).in('start_time', starts);
-  if (error) throw error;
-  return { conflict: data?.[0] || null, starts, lastHour };
-}
-function nextAvailableTimes(occupied, duration) {
-  const slots = new Set((occupied || []).map(a => Number(String(a.start_time).slice(0, 2))));
-  const result = [];
-  for (let hour = 8; hour <= 23 && hour + duration - 1 <= 23; hour++) {
-    if (Array.from({ length: duration }, (_, i) => hour + i).every(h => !slots.has(h))) result.push(`${String(hour).padStart(2, '0')}:00`);
-    if (result.length === 3) break;
+async function menu(event,db,user,input=''){
+  const reply=m=>lineReply(event.replyToken,typeof m==='string'?textMessage(m):m);
+  const line=event.source.userId, emp=String(user.emp_id);
+  const owner_key=sign(JSON.stringify([line,emp]));
+  const {createClient}=await import('@supabase/supabase-js');
+  const store=createClient(process.env.SUPABASE_URL,process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()||process.env.SUPABASE_KEY);
+  const table=()=>store.from('line339_drafts');
+  // Remove expired drafts on menu use without reading other owners' data.
+  const cleanup=await table().delete().lt('expires_at',new Date().toISOString());
+  if(cleanup.error)console.error('339 menu cleanup',cleanup.error.code);
+  const {data:old,error}=await table().select('revision,draft,ready,expires_at').eq('owner_key',owner_key).maybeSingle();
+  if(error){
+    console.error('339 menu setup',error.code);
+    return reply('選單暫時無法讀取，請管理員檢查 339.sql 和伺服器資料庫權限。');
   }
-  return result;
+  const active=old&&Date.parse(old.expires_at)>Date.now();
+  const [prefix,id,op,arg]=event.postback?.data?.split('|')||[];
+  if(event.postback&&(prefix!=='m5'||!active||id!==old.revision))return reply(expired);
+  const text=input.trim(), today=taipeiDate();
+  if(op==='cancel'||/^(取消|取消本次行程建立|放棄)$/.test(text)){
+    if(old){
+      const result=await table().delete().eq('owner_key',owner_key).eq('revision',old.revision).select('revision');
+      if(result.error)throw result.error;
+      if(!result.data.length)return reply(expired);
+    }
+    return reply('已退出選單，既有行程保留。');
+  }
+  let d=active?old.draft:{};
+  let hint='';
+  const start=/^(新增|新增行程|建立行程|重新開始|重來)$/.test(text);
+  if(start)d={};
+  else if(op==='save'||text==='確認建立'){
+    if(!active||!old.ready)return reply(expired);
+    const result=await store.rpc('commit_line339',{p_key:owner_key,p_revision:old.revision,p_line:line,p_emp:emp});
+    if(result.error)throw result.error;
+    if(result.data==='ok')return reply('✅ 已登錄 339\n'+summary(d)+'\n共 '+((d.sales_score+d.recruit_score)*d.duration)+' 分');
+    if(result.data!=='busy')return reply(expired);
+    delete d.start_time;
+    hint='確認時已有其他行程，請改選時間。';
+  }else if(op==='edit'&&Object.hasOwn(labels,arg)){
+    delete d[arg];
+    if(arg==='notes')d.askNotes=true;
+  }else if(op==='timePage')d.page=Number(arg);
+  else if(op==='date')d.activity_date=arg||event.postback.params?.date;
+  else if(op==='hour')d.start_time=arg;
+  else if(op==='kind')d.activity_type=arg;
+  else if(op==='hours')d.duration=Number(arg);
+  else if(op==='skip'){d.notes='';delete d.askNotes;}
+  else if(!event.postback&&!/^(選單|繼續|新增339|339|幫助|功能|你好|嗨)$/.test(text)){
+    if(d.askNotes||/^備註/.test(text)){
+      d.notes=text==='略過'?'':text.replace(/^備註[：:\s]*/,'');
+      delete d.askNotes;
+    }else if(/^姓名|^客戶姓名|^名字|^對象/.test(text))d.client_name=cleanName(text);
+    else if(/^[1-4]([個]?小時)?$/.test(text)&&d.start_time)d.duration=Number(text[0]);
+    else if(/^\d{1,2}月\d{1,2}日?$/.test(text))d.activity_date=parseSchedule(text).activity_date;
+    else if(ACTIVITY_TYPES.includes(text))d.activity_type=text;
+    else if(visits.test(text)&&text.length===2)d.activity_type='拜訪';
+    else if(/^(?:取消|沒有|不要|查詢|刪除|修改行程)/.test(text))return reply('若要放棄草稿請輸入「取消」。已登錄的行程請到 339 修改。');
+    else {
+      if (/\d{2,}小時|[05-9五六七八九十]小時/.test(text))return reply('時數限 1 至 4 小時。請輸入「選單」繼續。');
+      const parsed=parseSchedule(/^(?:[89]|1\d|2[0-3])$/.test(text)?text+':00':text);
+      if(parsed.activity_date)d.activity_date=parsed.activity_date;
+      if(parsed.start_time)d.start_time=parsed.start_time;
+      if(parsed.activity_type)d.activity_type=parsed.activity_type;
+      if(/小時|hours?|hr/i.test(text))d.duration=parsed.duration;
+      if(parsed.notes)d.notes=parsed.notes;
+      const plain=!parsed.activity_date&&!parsed.start_time&&!parsed.activity_type&&!/小時|hr|hours?/i.test(text);
+      const name=plain?text:parsed.client_name;
+      if(name&&!/^(上午|下午|中午|晚上|早上|傍晚|正午|行程|新增|請|今天|要|有)$/.test(name)&&(!plain||!d.client_name)&&!/[?？]/.test(name))d.client_name=name;
+    }
+  }
+  if(d.notes?.length>300){delete d.notes;d.askNotes=true;hint='請將備註縮短到 300 字內。';}
+  if(d.activity_date&&!validDate(d.activity_date)){delete d.activity_date;hint='日期無效。';}
+  if(d.start_time&&!slots.includes(d.start_time)){delete d.start_time;hint='339 只接受 08:00 至 23:00 整點。';}
+  if(d.client_name?.length>60){delete d.client_name;hint='請輸入 60 字內的姓名。';}
+  if(d.duration&&![1,2,3,4].includes(d.duration))delete d.duration;
+  if(d.activity_type!=='拜訪'&&!ACTIVITY_TYPES.includes(d.activity_type))delete d.activity_type;
+  const revision=randomUUID(),items=[];
+  function button(label,action,arg=''){
+    const data=['m5',revision,action,arg].join('|');
+    items.push({type:'action',action:action==='date'&&!arg?
+      {type:'datetimepicker',label,data,mode:'date',initial:today}:
+      {type:'postback',label,data,displayText:label}});
+  }
+  let question,ready=false;
+  if(d.activity_date&&d.start_time){
+    const {data,error}=await db.from('team_activities').select('start_time,activity_type').eq('emp_id',user.emp_id).eq('activity_date',d.activity_date);
+    if(error)throw error;
+    const taken=new Set(data.filter(a=>!['準增員名單','增員追蹤'].includes(a.activity_type)).map(a=>String(a.start_time).slice(0,5)));
+    const i=slots.indexOf(d.start_time);
+    if(Array.from({length:d.duration||1},(_,j)=>slots[i+j]).some(t=>!t||taken.has(t))){
+      delete d.start_time;
+      hint='時段已占用或超出當天，請改選時間或日期。';
+    }
+  }
+  if(!d.activity_date){
+    question='哪一天？也可以直接輸入日期。';
+    ['今天','明天','後天'].forEach((v,i)=>button(v,'date',addDays(today,i)));
+    button('其他日期','date');
+  }else if(!d.start_time){
+    question='幾點開始？可選整點或輸入「下午三點」。';
+    const offset=d.page===1?8:0;
+    slots.slice(offset,offset+8).forEach(t=>button(t,'hour',t));
+    button(offset?'08–15 點':'16–23 點','timePage',offset?0:1);
+    button('改日期','edit','activity_date');
+  }else if(!d.client_name){
+    question='請直接輸入對象姓名。';
+  }else if(!d.activity_type||d.activity_type==='拜訪'){
+    question=d.activity_type==='拜訪'?'這次拜訪要記在哪一類？':'請選活動類型。';
+    Object.keys(ACTIVITY_SCORES).forEach(t=>button(t,'kind',t));
+  }else if(!d.duration){
+    question='這次共幾小時？';
+    for(let i=1;i<=4;i++)button(i+' 小時','hours',i);
+  }else if(d.askNotes){
+    question='請輸入備註。';
+    button('略過','skip');
+  }else{
+    ready=true;
+    [d.sales_score,d.recruit_score]=ACTIVITY_SCORES[d.activity_type];
+    question='銷售 '+d.sales_score*d.duration+' 分｜增員 '+d.recruit_score*d.duration+' 分\n確認後才登錄 339。';
+    button('確認建立','save');
+    for(const [k,v] of Object.entries(labels))button(k==='notes'?'填寫備註':'改'+v,'edit',k);
+  }
+  button('取消','cancel');
+  const row={owner_key,revision,draft:d,ready,expires_at:new Date(Date.now()+1800000).toISOString()};
+  const saved=await (old?table().update(row).eq('owner_key',owner_key).eq('revision',old.revision):table().insert(row)).select('revision');
+  if(saved.error&&saved.error.code!=='23505')throw saved.error;
+  if(!saved.data?.length)return reply(expired);
+  return reply({...textMessage(['📅 339 行程草稿 · 30 分鐘有效',summary(d),hint,question].filter(Boolean).join('\n')),quickReply:{items}});
 }
+function summary(d){
+  return [d.activity_date,d.start_time,d.client_name,d.activity_type,d.duration&&d.duration+' 小時',d.notes&&'\n備註：'+d.notes].filter(Boolean).join(' ');
+}
+
+
 async function getLinkedUser(supabase, lineUserId) {
   const { data, error } = await supabase.from('team_users').select('emp_id, name, role, is_active').eq('line_user_id', lineUserId).maybeSingle();
   if (error) throw error;
@@ -189,7 +279,7 @@ async function handleTextEvent(event, supabase) {
     let reply = '❌ 員編或密碼錯誤。';
     if (user && user.is_active !== false && user.password === password && user.password !== '000000') {
       const { error } = await supabase.from('team_users').update({ line_user_id: lineUserId }).eq('emp_id', empId);
-      reply = error ? '綁定失敗，請稍後再試。' : `🎉 綁定成功，${user.name}！之後可在 LINE 查看行程或建立 339 行程。`;
+      reply = error ? '綁定失敗，請稍後再試。' : `🎉 綁定成功，${user.name}！輸入「新增」開始，或直接傳姓名。`;
     } else if (user?.password === '000000') reply = '🔒 請先登入網頁版修改預設密碼，再回 LINE 綁定。';
     return lineReply(event.replyToken, textMessage(reply));
   }
@@ -197,7 +287,7 @@ async function handleTextEvent(event, supabase) {
   const user = await getLinkedUser(supabase, lineUserId);
   if (!user) return lineReply(event.replyToken, textMessage('此 LINE 尚未綁定有效帳號。請先完成系統帳號綁定。'));
 
-  if (message === '取消本次行程建立' || message === '取消') return lineReply(event.replyToken, textMessage('已取消，沒有新增任何行程。'));
+
   if (/^(?:今日行程|今天行程|我的行程|看行程)$/.test(message)) {
     const date = taipeiDate();
     const { data, error } = await supabase.from('team_activities').select('start_time, activity_type, client_name, notes').eq('emp_id', user.emp_id).eq('activity_date', date).order('start_time', { ascending: true });
@@ -215,47 +305,12 @@ async function handleTextEvent(event, supabase) {
     return lineReply(event.replyToken, textMessage(status === '需要繼續追蹤' ? `✅ 已記錄「${clientName}」進度，之後仍會提醒追蹤。` : `✅ 已記錄「${clientName}」進度並結案。`));
   }
 
-  if (isScheduleIntent(message)) {
-    const activity = parseSchedule(message);
-    const missing = missingFields(activity);
-    if (missing.length) return lineReply(event.replyToken, textMessage(`資料還不完整，缺少：${missing.join('、')}。請補齊後重新傳送完整內容，例如：明天 14:00 王小明 面談 備註談家庭保障`));
-    if (activity.activity_date < taipeiDate()) return lineReply(event.replyToken, textMessage('日期已經過去，請提供今天或之後的日期。'));
-    if (Number(activity.start_time.slice(3, 5)) !== 0) return lineReply(event.replyToken, textMessage('目前 339 使用整點時段，請改用 14:00 這類整點時間。'));
-    if (Number(activity.start_time.slice(0, 2)) < 8 || Number(activity.start_time.slice(0, 2)) + activity.duration - 1 > 23) return lineReply(event.replyToken, textMessage('目前 339 可安排時段為 08:00–23:00，請調整時間或時數。'));
-    const check = await findConflicts(supabase, user.emp_id, activity);
-    if (check.conflict) {
-      const { data } = await supabase.from('team_activities').select('start_time').eq('emp_id', user.emp_id).eq('activity_date', activity.activity_date);
-      const options = nextAvailableTimes(data, activity.duration);
-      return lineReply(event.replyToken, textMessage(`這個時段已有「${check.conflict.activity_type}｜${check.conflict.client_name}」。${options.length ? `可選空檔：${options.join('、')}。請回覆「${options[0]}」並附上原行程內容，或重新輸入完整行程。` : '當天沒有符合時數的空檔，請改選日期或時數。'}`));
-    }
-    return lineReply(event.replyToken, confirmCard({ ...activity, emp_id: user.emp_id }));
-  }
-
-  if (/^(?:幫助|功能|選單|你好|嗨)$/.test(message)) {
-    return lineReply(event.replyToken, textMessage(`你好，${user.name}！我是 339 行程助理。\n\n• 查看：輸入「今日行程」\n• 新增：明天 14:00 王小明 面談 備註談保障\n• 時數：可加上「2小時」\n• 支援：約訪、面談、談建議書、簽約、客戶服務、增員活動、增員約訪、增員面談\n\n我會先檢查時段並顯示確認卡，確認後才寫入你的 339。`));
-  }
-  return lineReply(event.replyToken, textMessage('可以輸入「今日行程」查看安排，或直接說「明天 14:00 王小明 面談」建立行程。新增前會先請你確認。'));
+  return menu(event,supabase,user,message);
 }
-
-async function handlePostbackEvent(event, supabase) {
-  const params = new URLSearchParams(event.postback?.data || '');
-  if (params.get('a') !== 'schedule_confirm') return;
-  const payload = verifyAction(params.get('d'), params.get('s'));
-  if (!payload || payload.exp < Date.now()) return lineReply(event.replyToken, textMessage('這張確認卡已失效，請重新輸入行程內容。'));
-  const user = await getLinkedUser(supabase, event.source?.userId);
-  if (!user || user.emp_id !== payload.emp_id) return lineReply(event.replyToken, textMessage('帳號驗證失敗，未建立行程。請重新綁定後再試。'));
-  const check = await findConflicts(supabase, user.emp_id, payload);
-  if (check.conflict) return lineReply(event.replyToken, textMessage(`剛才確認期間，${payload.start_time} 已被其他行程占用。這筆尚未建立，請重新安排時間。`));
-  const [salesScore, recruitScore] = ACTIVITY_SCORES[payload.activity_type] || [0, 0];
-  const rows = Array.from({ length: payload.duration }, (_, offset) => ({
-    emp_id: user.emp_id, activity_date: payload.activity_date,
-    start_time: `${String(Number(payload.start_time.slice(0, 2)) + offset).padStart(2, '0')}:00`,
-    activity_type: payload.activity_type, client_name: payload.client_name, notes: payload.notes || '',
-    sales_score: salesScore, recruit_score: recruitScore
-  }));
-  const { error } = await supabase.from('team_activities').insert(rows);
-  if (error) throw error;
-  return lineReply(event.replyToken, textMessage(`✅ 已建立 ${payload.activity_date} ${payload.start_time} 的「${payload.activity_type}｜${payload.client_name}」${payload.duration > 1 ? `，共 ${payload.duration} 小時` : ''}。\n\n339 已更新；個人行事曆訂閱會在下次同步時讀取此行程。`));
+async function handlePostbackEvent(event,db){
+  const user=await getLinkedUser(db,event.source.userId);
+  if(!user)return lineReply(event.replyToken,textMessage('請先綁定有效帳號。'));
+  return menu(event,db,user);
 }
 
 async function processEvent(event) {
@@ -285,12 +340,12 @@ async function processEvent(event) {
 }
 
 export function GET() {
-  return new Response('339 LINE v3 | POST required for delivery', { headers: { 'Cache-Control': 'no-store' } });
+  return new Response('339 LINE v5 | POST required for delivery', { headers: { 'Cache-Control': 'no-store' } });
 }
 
 export async function POST(request) {
   let stage = 'config';
-  console.info('339 v3 POST');
+  console.info('339 v5 POST');
   try {
     const reject = (status, stage) => {
       console.error('339 webhook', status, stage);
@@ -310,7 +365,7 @@ export async function POST(request) {
     catch { return reject(400, 'invalid JSON'); }
     if (!Array.isArray(body?.events)) return reject(400, 'missing events');
     if (body.events.length === 0) {
-      console.info('339 v3 verify OK');
+      console.info('339 v5 verify OK');
       return new Response('OK', { status: 200 });
     }
     stage = 'events';
@@ -319,7 +374,7 @@ export async function POST(request) {
     for (const event of body.events) await processEvent(event);
     return new Response('OK');
   } catch (error) {
-    console.error('339 v3 failed', stage, error.name, error.code);
+    console.error('339 v5 failed', stage, error.name, error.code);
     return new Response('Webhook failed', { status: 500 });
   }
 }
