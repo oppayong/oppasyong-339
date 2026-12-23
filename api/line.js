@@ -1,3 +1,4 @@
+import {digest,get,real} from '../lib/core.js';
 import { createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
 
 const TZ = 'Asia/Taipei';
@@ -83,7 +84,7 @@ function parseSchedule(input) {
     const [y, m, d] = today.split('-').map(Number);
     const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay() || 7;
     let delta = dayIndex - weekday;
-    if (/下週|下星期/.test(match[0]) || delta <= 0) delta += 7;
+    if (/下週|下星期/.test(match[0]) || (delta < 0 && !/本週|這週/.test(match[0]))) delta += 7;
     activityDate = addDays(today, delta); text = text.replace(match[0], ' ');
   }
 
@@ -191,13 +192,14 @@ async function menu(event,db,user,input=''){
       if(/小時|hours?|hr/i.test(text))d.duration=parsed.duration;
       if(parsed.notes)d.notes=parsed.notes;
       const plain=!parsed.activity_date&&!parsed.start_time&&!parsed.activity_type&&!/小時|hr|hours?/i.test(text);
-      const name=plain?text:parsed.client_name;
+      const name=plain?text:parsed.client_name.replace(/^客戶(?=.{2,})/,'');
       if(name&&!/^(上午|下午|中午|晚上|早上|傍晚|正午|行程|新增|請|今天|要|有)$/.test(name)&&(!plain||!d.client_name)&&!/[?？]/.test(name))d.client_name=name;
     }
   }
   if(d.notes?.length>300){delete d.notes;d.askNotes=true;hint='請將備註縮短到 300 字內。';}
   if(d.activity_date&&!validDate(d.activity_date)){delete d.activity_date;hint='日期無效。';}
-  if(d.start_time&&!slots.includes(d.start_time)){delete d.start_time;hint='339 只接受 08:00 至 23:00 整點。';}
+  if(d.start_time&&/^0[1-7]:00$/.test(d.start_time))hint='請選擇上午或下午的整點。';
+  if(d.start_time&&!slots.includes(d.start_time)){delete d.start_time;hint||='339 只接受 08:00 至 23:00 整點。';}
   if(d.client_name?.length>60){delete d.client_name;hint='請輸入 60 字內的姓名。';}
   if(d.duration&&![1,2,3,4].includes(d.duration))delete d.duration;
   if(d.activity_type!=='拜訪'&&!ACTIVITY_TYPES.includes(d.activity_type))delete d.activity_type;
@@ -248,6 +250,7 @@ async function menu(event,db,user,input=''){
     for(const [k,v] of Object.entries(labels))button(k==='notes'?'填寫備註':'改'+v,'edit',k);
   }
   button('取消','cancel');
+  d.notes??='';
   const row={owner_key,revision,draft:d,ready,expires_at:new Date(Date.now()+1800000).toISOString()};
   const saved=await (old?table().update(row).eq('owner_key',owner_key).eq('revision',old.revision):table().insert(row)).select('revision');
   if(saved.error&&saved.error.code!=='23505')throw saved.error;
@@ -270,20 +273,14 @@ async function handleTextEvent(event, supabase) {
   const lineUserId = event.source?.userId;
   if (!lineUserId) return lineReply(event.replyToken, textMessage('無法辨識 LINE 使用者，請改用一對一聊天室操作。'));
 
-  if (message.startsWith('綁定')) {
-    const parts = message.split(/\s+/);
-    if (parts.length < 3) return lineReply(event.replyToken, textMessage('綁定格式：綁定 員編 密碼。建議完成綁定後刪除這則訊息。'));
-    const [, empId, password] = parts;
-    const { data: user, error: lookupError } = await supabase.from('team_users').select('emp_id, password, name, role, is_active').eq('emp_id', empId).maybeSingle();
-    if (lookupError) throw lookupError;
-    let reply = '❌ 員編或密碼錯誤。';
-    if (user && user.is_active !== false && user.password === password && user.password !== '000000') {
-      const { error } = await supabase.from('team_users').update({ line_user_id: lineUserId }).eq('emp_id', empId);
-      reply = error ? '綁定失敗，請稍後再試。' : `🎉 綁定成功，${user.name}！輸入「新增」開始，或直接傳姓名。`;
-    } else if (user?.password === '000000') reply = '🔒 請先登入網頁版修改預設密碼，再回 LINE 綁定。';
-    return lineReply(event.replyToken, textMessage(reply));
+  if(message.startsWith('綁定')){
+    const code=message.match(/^綁定\s*([a-f0-9]{16})$/i)?.[1]?.toLowerCase();
+    if(!code)return lineReply(event.replyToken,textMessage('請到 339 個人設定產生綁定碼，請勿傳密碼。'));
+    const hash=digest(code);
+    const row=await get(supabase.from('team_users').select('emp_id').eq('bind_digest',hash).maybeSingle());
+    const status=row&&await get(supabase.rpc('ops339',{op:'bind',emp:String(row.emp_id),d:{digest:hash,line:lineUserId}}));
+    return lineReply(event.replyToken,textMessage(status==='ok'?'綁定成功！輸入「新增」開始。':status==='linked'?'此 LINE 已綁定其他帳號，請先解除。':'綁定碼已失效，請重新產生。'));
   }
-
   const user = await getLinkedUser(supabase, lineUserId);
   if (!user) return lineReply(event.replyToken, textMessage('此 LINE 尚未綁定有效帳號。請先完成系統帳號綁定。'));
 
@@ -292,7 +289,7 @@ async function handleTextEvent(event, supabase) {
     const date = taipeiDate();
     const { data, error } = await supabase.from('team_activities').select('start_time, activity_type, client_name, notes').eq('emp_id', user.emp_id).eq('activity_date', date).order('start_time', { ascending: true });
     if (error) throw error;
-    const rows = (data || []).filter(a => a.activity_type !== '準增員名單');
+    const rows = (data || []).filter(real);
     const reply = rows.length ? `📅 ${date}｜${user.name} 的 339 行程\n\n${rows.map(a => `${a.start_time}｜${a.activity_type}｜${a.client_name}${a.notes ? `\n　${a.notes}` : ''}`).join('\n\n')}` : `📅 ${date} 目前沒有已登錄的 339 行程。`;
     return lineReply(event.replyToken, textMessage(reply));
   }
@@ -300,8 +297,8 @@ async function handleTextEvent(event, supabase) {
   const progress = message.match(/^更新進度：(.*?) (已增加臨時帳號|確認不增加|需要繼續追蹤)$/);
   if (progress) {
     const [, clientName, status] = progress;
-    const { error } = await supabase.from('team_activities').insert({ emp_id: user.emp_id, activity_date: taipeiDate(), start_time: '00:00', activity_type: '增員追蹤', client_name: clientName.trim(), notes: status, sales_score: 0, recruit_score: 0 });
-    if (error) throw error;
+    const result=await get(supabase.rpc('ops339',{op:'progress',emp:String(user.emp_id),d:{event:event.webhookEventId||event.message.id,line:lineUserId,activity_date:taipeiDate(),start_time:'00:00',client_name:clientName.trim(),notes:status}}));
+    if(result!=='ok')throw Error('progress');
     return lineReply(event.replyToken, textMessage(status === '需要繼續追蹤' ? `✅ 已記錄「${clientName}」進度，之後仍會提醒追蹤。` : `✅ 已記錄「${clientName}」進度並結案。`));
   }
 
@@ -328,7 +325,7 @@ async function processEvent(event) {
       return await lineReply(replyToken, textMessage('339 已收到訊息，LINE 收發正常。輸入「今日行程」可檢查帳號綁定。'));
     }
     const { createClient } = await import('@supabase/supabase-js');
-    const db = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
+    const db = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()||process.env.SUPABASE_KEY);
     if (type === 'message') return await handleTextEvent(event, db);
     return await handlePostbackEvent(event, db);
   } catch (e) {

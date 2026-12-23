@@ -1,195 +1,110 @@
-import { createClient } from '@supabase/supabase-js';
-import { createHmac } from 'crypto';
-
-export default async function handler(req, res) {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('Expires', '0');
-
-  if (req.method !== 'POST') return res.status(405).send('Method Not Allowed');
-
-  const { action, credentials, payload } = req.body;
-  if (!credentials || !credentials.empId || !credentials.password) {
-    return res.status(401).json({ error: '缺少驗證憑證' });
-  }
-
-  const SUPABASE_URL = process.env.SUPABASE_URL;
-  const SUPABASE_KEY = process.env.SUPABASE_KEY;
-  const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
-
-  const { data: user, error: authErr } = await supabase
-    .from('team_users')
-    .select('*')
-    .eq('emp_id', credentials.empId)
-    .eq('password', credentials.password)
-    .single();
-
-  if (authErr || !user) return res.status(401).json({ error: '帳號或密碼錯誤' });
-  if (user.is_active === false) return res.status(403).json({ error: '帳號已被停權' });
-
-  // Server-side 權限判定基準
-  const isSuperAdmin = user.role === 'admin';
-  const targetEmpId = isSuperAdmin && payload.viewingEmpId && payload.viewingEmpId !== 'ALL' 
-                      ? payload.viewingEmpId 
-                      : user.emp_id;
-
-  try {
-    switch (action) {
-      case 'login': return res.status(200).json({ ...user, calendar_token: createHmac('sha256', SUPABASE_KEY).update(String(user.emp_id)).digest('hex') });
-      case 'get_team':
-        if (!isSuperAdmin) return res.status(403).json({ error: '無權限' });
-        const { data: team } = await supabase.from('team_users').select('emp_id, name, is_active, role');
-        return res.status(200).json(team);
-      case 'update_password':
-        await supabase.from('team_users').update({ password: payload.newPassword }).eq('emp_id', user.emp_id);
-        return res.status(200).json({ ok: true });
-
-      // ================= 6.2 CRM 核心 API =================
-      case 'load_crm':
-        // 權限隔離：一般業務永遠只能撈自己的 emp_id
-        let cQuery = supabase.from('team_customers').select('*').order('last_contact_date', { ascending: false });
-        let logQuery = supabase.from('team_contacts').select('*').order('contact_date', { ascending: false });
-        
-        if (!isSuperAdmin || payload.viewingEmpId !== 'ALL') {
-           cQuery = cQuery.eq('emp_id', targetEmpId);
-           logQuery = logQuery.eq('emp_id', targetEmpId);
-        }
-        
-        const [cRes, lRes] = await Promise.all([cQuery, logQuery]);
-        return res.status(200).json({ customers: cRes.data || [], contacts: lRes.data || [] });
-
-      case 'save_customer': {
-        const customerData = payload.customerData || {};
-        if (!customerData.id) delete customerData.id;
-        let existingCustomer = null;
-        if (customerData.id) {
-          const { data, error } = await supabase.from('team_customers').select('id, emp_id').eq('id', customerData.id).maybeSingle();
-          if (error) throw new Error(error.message);
-          existingCustomer = data;
-          if (!existingCustomer) return res.status(404).json({ error: '找不到客戶資料' });
-          if (!isSuperAdmin && existingCustomer.emp_id !== user.emp_id) return res.status(403).json({ error: '無權限修改其他業務員的客戶' });
-        }
-        let ownerEmpId = existingCustomer ? existingCustomer.emp_id : targetEmpId;
-        if (!existingCustomer && isSuperAdmin && payload.ownerEmpId && payload.ownerEmpId !== 'ALL') {
-          ownerEmpId = payload.ownerEmpId;
-          const { data: owner, error } = await supabase.from('team_users').select('emp_id').eq('emp_id', ownerEmpId).maybeSingle();
-          if (error) throw new Error(error.message);
-          if (!owner) return res.status(400).json({ error: '名單負責人不存在' });
-        }
-        const { data: savedCust, error: cErr } = await supabase.from('team_customers').upsert({ ...customerData, emp_id: ownerEmpId }).select().single();
-        if (cErr) throw new Error(cErr.message);
-        return res.status(200).json(savedCust);
-      }
-
-      case 'save_contact': {
-        const contactData = payload.contactData || {};
-        if (!contactData.customer_id) return res.status(400).json({ error: '缺少客戶資料' });
-        const { data: customer, error: customerErr } = await supabase.from('team_customers').select('id, emp_id').eq('id', contactData.customer_id).maybeSingle();
-        if (customerErr) throw new Error(customerErr.message);
-        if (!customer) return res.status(404).json({ error: '找不到客戶' });
-        if (!isSuperAdmin && customer.emp_id !== user.emp_id) return res.status(403).json({ error: '無權限存取其他業務員的客戶' });
-        const contactPayload = { ...contactData, emp_id: customer.emp_id };
-        if (contactPayload.id) {
-          const { data: existingContact, error } = await supabase.from('team_contacts').select('id, emp_id').eq('id', contactPayload.id).maybeSingle();
-          if (error) throw new Error(error.message);
-          if (existingContact && existingContact.emp_id !== user.emp_id && !isSuperAdmin) return res.status(403).json({ error: '無權限修改其他業務員的定聯紀錄' });
-        }
-        const customerUpdates = { last_contact_date: contactPayload.contact_date, next_contact_date: contactPayload.next_contact_date || null };
-        if (payload.customerData && Object.prototype.hasOwnProperty.call(payload.customerData, 'phone')) customerUpdates.phone = String(payload.customerData.phone || '').trim();
-        const { error: updateErr } = await supabase.from('team_customers').update(customerUpdates).eq('id', customer.id).eq('emp_id', customer.emp_id);
-        if (updateErr) throw new Error(updateErr.message);
-        const { error: contactErr } = await supabase.from('team_contacts').upsert(contactPayload);
-        if (contactErr) throw new Error(contactErr.message);
-        return res.status(200).json({ ok: true });
-      }
-
-      // ================= 6.1 既有 API (無損相容) =================
-      case 'load_activities':
-        let q = supabase.from('team_activities').select('*');
-        if (!isSuperAdmin || payload.viewingEmpId !== 'ALL') { q = q.eq('emp_id', targetEmpId); }
-        const { data: acts } = await q;
-        return res.status(200).json(acts);
-
-      case 'load_org':
-        const { data: orgList } = await supabase.from('activities').select('notes').eq('client_name', 'APP_VAULT_V1').limit(1);
-        return res.status(200).json(orgList && orgList.length > 0 ? orgList[0] : null);
-
-      case 'save_org':
-        if (!isSuperAdmin) return res.status(403).json({ error: '無權限' });
-        const { data: updatedRows } = await supabase.from('activities').update({ notes: payload.notes }).eq('client_name', 'APP_VAULT_V1').select();
-        if (!updatedRows || updatedRows.length === 0) {
-           await supabase.from('activities').insert({ activity_date: '2099-12-31', start_time: '00:00', activity_type: 'VAULT', client_name: 'APP_VAULT_V1', notes: payload.notes });
-        }
-        return res.status(200).json({ ok: true });
-
-      case 'save_activity':
-        const activity = payload.activityPayload;
-        if (!activity) return res.status(400).json({ error: '缺少行程資料' });
-        let existingActivity = null;
-        if (activity.id) {
-          const { data, error } = await supabase.from('team_activities').select('id, emp_id').eq('id', activity.id).maybeSingle();
-          if (error) throw new Error(error.message);
-          existingActivity = data;
-          if (existingActivity && !isSuperAdmin && existingActivity.emp_id !== user.emp_id) return res.status(403).json({ error: '無權限修改其他業務員的行程' });
-        }
-        activity.emp_id = existingActivity ? existingActivity.emp_id : targetEmpId;
-        
-        // 🌟 CRM 雙向連動引擎：自動建檔與綁定
-        if (payload.activityPayload.client_name && payload.activityPayload.activity_type !== '準增員名單') {
-            let custId = payload.activityPayload.customer_id;
-            if (!custId) {
-                // 利用姓名反查
-                const { data: existCust } = await supabase.from('team_customers')
-                    .select('id').eq('emp_id', targetEmpId).eq('name', payload.activityPayload.client_name).single();
-                if (existCust) {
-                    custId = existCust.id;
-                } else {
-                    // 自動建立潛在客戶
-                    const { data: newCust } = await supabase.from('team_customers')
-                        .insert({ emp_id: targetEmpId, name: payload.activityPayload.client_name, source: '339行程自動建立' })
-                        .select('id').single();
-                    if (newCust) custId = newCust.id;
-                }
-            }
-            if (custId) {
-                payload.activityPayload.customer_id = custId;
-                // 更新客戶最後互動日
-                await supabase.from('team_customers').update({ 
-                    last_contact_date: payload.activityPayload.activity_date 
-                }).eq('id', custId).eq('emp_id', activity.emp_id);
-            }
-        }
-        
-        const { error: saveActErr } = await supabase.from('team_activities').upsert(payload.activityPayload);
-        if (saveActErr) throw new Error(saveActErr.message);
-        return res.status(200).json({ ok: true });
-
-      case 'delete_activity':
-        let delQ = supabase.from('team_activities').delete().eq('id', payload.id);
-        if (!isSuperAdmin) delQ = delQ.eq('emp_id', targetEmpId);
-        await delQ; return res.status(200).json({ ok: true });
-
-      case 'create_user':
-        if (!isSuperAdmin) return res.status(403).json({ error: '無權限' });
-        await supabase.from('team_users').insert({ emp_id: payload.empId, password: payload.password, name: payload.name, role: 'agent' });
-        return res.status(200).json({ ok: true });
-
-      case 'update_user':
-        if (!isSuperAdmin) return res.status(403).json({ error: '無權限' });
-        await supabase.from('team_users').update(payload.updateData).eq('emp_id', payload.empId);
-        return res.status(200).json({ ok: true });
-
-      case 'delete_user':
-        if (!isSuperAdmin) return res.status(403).json({ error: '無權限' });
-        await supabase.from('team_activities').delete().eq('emp_id', payload.empId);
-        await supabase.from('team_customers').delete().eq('emp_id', payload.empId);
-        await supabase.from('team_contacts').delete().eq('emp_id', payload.empId);
-        await supabase.from('team_users').delete().eq('emp_id', payload.empId);
-        return res.status(200).json({ ok: true });
-
-      default: return res.status(400).json({ error: 'Invalid Action' });
+import {client,token,digest,get,hash,check,pages} from '../lib/core.js';
+import CryptoJS from 'crypto-js';
+import {randomUUID} from 'node:crypto';
+const until=ms=>new Date(Date.now()+ms).toISOString();
+const admin=u=>u.role==='admin'&&String(u.emp_id)===(process.env.ADMIN_EMP_ID||'200106583');
+const publicUser=u=>({name:u.name,emp_id:u.emp_id,is_active:u.is_active,role:admin(u)?'admin':'agent'});
+function publicTree(n){return {id:n.id,name:n.name,status:n.status,children:(n.children||[]).map(publicTree)}}
+export default async function handler(req,res){
+ res.setHeader('Cache-Control','no-store');
+ const fail=(error='無權限',code=403)=>res.status(code).json({error});
+ const ok=(v={ok:true})=>res.status(200).json(v);
+ if(req.method!=='POST'||!req.headers['content-type']?.includes('application/json'))return fail('請使用 JSON',405);
+ const {action,credentials:c={},payload:p={}}=req.body||{};
+ try{
+ const db=client(),users=()=>db.from('team_users'),acts=()=>db.from('team_activities'),customers=()=>db.from('team_customers');
+ const login=action==='login';
+ if(!login&&!/^[a-f0-9]{64}$/.test(c.session||''))return fail('請重新登入',401);
+ const u=await get(users().select('*').eq(login?'emp_id':'session_digest',login?String(c.empId):digest(c.session)).maybeSingle());
+ if(!u||u.is_active===false)return fail('帳號或密碼錯誤，或帳號停權',401);
+ const me=u.emp_id,root=admin(u),own=data=>get(users().update(data).eq('emp_id',me).select('emp_id').single());
+ if(login){
+   if(!await check(c.password,u.password))return fail('帳號或密碼錯誤',401);
+   const session=token();
+   await get(users().update({password:await hash(c.password),session_digest:digest(session),session_until:until(43200000)}).eq('emp_id',me).eq('password',u.password).select('emp_id').single());
+   return ok({...publicUser(u),session});
+ }
+ if(!(Date.parse(u.session_until)>Date.now()))return fail('請重新登入',401);
+ const owner=root&&p.viewingEmpId?p.viewingEmpId:me;
+ const ops=async(op,d,emp=owner)=>{
+   if(emp==='ALL')return fail('請先選擇一位負責人');
+   const status=await get(db.rpc('ops339',{op,emp:String(emp),d}));
+   return status==='ok'?ok():fail(status==='busy'?'時段已被占用，未覆寫任何行程':'紀錄已變動、時數超出或無權限',409);
+ };
+ switch(action){
+ case 'logout':await own({session_digest:null});return ok();
+ case 'update_password':
+   if(typeof p.newPassword!=='string'||p.newPassword.length<8||p.newPassword.length>128)return fail('新密碼需 8–128 字',400);
+   await own({password:await hash(p.newPassword),bind_digest:null});return ok();
+ case 'link_code':{
+   if(await check('000000',u.password))return fail('請先修改預設密碼');
+   const code=token().slice(0,16);
+   await own({bind_digest:digest(code),bind_until:until(300000)});return ok({code});
+ }
+ case 'unlink':await own({line_user_id:null,bind_digest:null});return ok();
+ case 'calendar':{
+   const key=token();await own({calendar_digest:digest(key)});return ok({key});
+ }
+ case 'revoke_calendar':await own({calendar_digest:null});return ok();
+ case 'load_activities':return ok((await pages(()=>{
+    let q=acts().select('*').order('id');
+    return owner==='ALL'&&root?q:q.eq('emp_id',owner)
+ })).map(a=>({...a,start_time:String(a.start_time).slice(0,5)})));
+ case 'save_activity':{
+    const a=p.activityPayload;
+    if(!a||a.activity_type==='增員追蹤')return fail();
+    return await ops('save',{id:a.id,client_name:String(a.client_name||'').trim(),notes:a.notes||'',activity_type:a.activity_type,activity_date:a.activity_date,start_time:a.start_time,duration:a.duration||1},root?a.emp_id:me);
+ }
+ case 'delete_activity':await get(acts().delete().eq('emp_id',owner).eq('id',p.id).select('id').single());return ok();
+ case 'load_crm':{
+    const scoped=q=>root&&owner==='ALL'?q:q.eq('emp_id',owner);
+    const [list,logs]=await Promise.all([
+      pages(()=>scoped(customers().select('id,emp_id,name,phone,status,level,last_contact_date,next_contact_date').order('id'))),
+      pages(()=>scoped(db.from('team_contacts').select('id,emp_id,customer_id,contact_date,contact_type,result,note,next_contact_date').order('contact_date',{ascending:false}).order('created_at',{ascending:false}).order('id')))
+    ]);
+    const byId=new Map(list.map(c=>[c.id,{...c,contacts:[]}]));
+    for(const entry of logs){
+      const c=byId.get(entry.customer_id);
+      if(c&&c.emp_id===entry.emp_id)c.contacts.push(entry);
     }
-  } catch (e) {
-    return res.status(500).json({ error: e.message });
-  }
+    return ok([...byId.values()]);
+ }
+ case 'customer':{
+   if(owner==='ALL'||!p.name?.trim())return fail('請選擇負責人並填姓名');
+   const data={name:p.name.trim(),phone:p.phone?.trim()||'',status:p.status,level:p.level,next_contact_date:p.next_contact_date||null};
+   const q=p.id?customers().update(data).eq('emp_id',owner).eq('id',p.id):
+      customers().insert({...data,id:randomUUID(),emp_id:owner,level:data.level||'C級客戶',status:data.status||'潛在客戶',tags:[],notes:'',source:'手動建立',created_at:new Date().toISOString()});
+   return ok(await get(q.select('*').single()));
+ }
+ case 'contact':if(!p.result?.trim()||!p.contact_type?.trim())return fail('請填寫方式和結果');return await ops('contact',{id:p.id,note:p.note?.trim()||'',phone:p.phone?.trim(),next_date:p.next_contact_date||null,contact_type:p.contact_type,result:p.result.trim()});
+ case 'load_org':{
+    const row=await get(db.from('activities').select('notes').eq('client_name','APP_VAULT_V1').limit(1).maybeSingle());
+    if(!row)return ok(null);
+    const tree=JSON.parse(CryptoJS.AES.decrypt(row.notes,'123456').toString(CryptoJS.enc.Utf8)).orgTree;
+    return ok({orgTree:root?tree:publicTree(tree)});
+ }
+ }
+ if(!root)return fail();
+ if(action==='save_org'){
+    const notes=CryptoJS.AES.encrypt(JSON.stringify({orgTree:p.orgTree}),'123456').toString();
+    const changed=await get(db.from('activities').update({notes}).eq('client_name','APP_VAULT_V1').select('client_name'));
+    if(!changed.length)await get(db.from('activities').insert({activity_date:'2099-12-31',start_time:'00:00',activity_type:'VAULT',client_name:'APP_VAULT_V1',notes}));
+    return ok();
+ }
+ if(action==='get_team')return ok((await pages(()=>users().select('emp_id,name,is_active,role').order('emp_id'))).map(publicUser));
+ if(action==='create_user'){
+   if(!p.empId||p.empId==='ALL'||!p.name||typeof p.password!=='string'||p.password.length<8||p.password.length>128)return fail('請填寫資料並使用 8–128 字元的專屬初始密碼');
+   await get(users().insert({emp_id:p.empId,name:p.name,password:await hash(p.password),role:'agent',is_active:true}));return ok();
+ }
+ if(action==='delete_user')return await ops('remove',{},p.empId);
+ if(action==='update_user'){
+    const value=p.updateData;
+    const data={session_digest:null,calendar_digest:null,bind_digest:null};
+    if(typeof value.is_active==='boolean')data.is_active=value.is_active;
+    else if(typeof value.password==='string'&&value.password.trim().length>=8&&value.password.length<=128){data.password=await hash(value.password.trim());data.line_user_id=null}
+    else return fail();
+    await get(users().update(data).eq('emp_id',p.empId).neq('role','admin').select('emp_id').single());return ok();
+ }
+ return fail();
+ }catch(e){if(e.code==='P3390')return fail('仍有客戶或定聯資料，請先停權並安排交接。',409);console.error('339 db',e.code);return fail('資料庫操作未完成，請重新整理並確認權限',500)}
 }
