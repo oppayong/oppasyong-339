@@ -9,6 +9,14 @@ const ACTIVITY_SCORES = {
 };
 const ACTIVITY_TYPES = Object.keys(ACTIVITY_SCORES).sort((a, b) => b.length - a.length);
 
+export const config = { api: { bodyParser: false } };
+
+async function readRawBody(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  return Buffer.concat(chunks);
+}
+
 function taipeiDate(date = new Date()) {
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
   const value = Object.fromEntries(parts.map(p => [p.type, p.value]));
@@ -242,8 +250,8 @@ export default async function handler(req, res) {
 
   const channelSecret = process.env.LINE_CHANNEL_SECRET;
   if (!channelSecret) return res.status(500).send('LINE_CHANNEL_SECRET is not configured');
+  const rawBody = await readRawBody(req);
   if (channelSecret) {
-    const rawBody = req.rawBody;
     const signature = req.headers['x-line-signature'];
     if (!rawBody || !signature) return res.status(400).send('Missing LINE signature');
     const expected = createHmac('sha256', channelSecret).update(rawBody).digest('base64');
@@ -251,9 +259,11 @@ export default async function handler(req, res) {
     if (a.length !== b.length || !timingSafeEqual(a, b)) return res.status(401).send('Invalid LINE signature');
   }
 
+  let body;
+  try { body = JSON.parse(rawBody.toString('utf8')); } catch { return res.status(400).send('Invalid JSON body'); }
   const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
   try {
-    for (const event of req.body?.events || []) {
+    for (const event of body?.events || []) {
       try {
         if (event.type === 'message' && event.message?.type === 'text') await handleTextEvent(event, supabase);
         else if (event.type === 'postback') await handlePostbackEvent(event, supabase);
@@ -268,3 +278,4 @@ export default async function handler(req, res) {
     return res.status(500).send('Server Error');
   }
 }
+
