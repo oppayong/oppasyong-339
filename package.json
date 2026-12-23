@@ -1,5 +1,6 @@
 {
   "name": "rongan-api",
+  "type": "module",
   "dependencies": {
     "@supabase/supabase-js": "^2.39.0",
     "crypto-js": "^4.2.0"
