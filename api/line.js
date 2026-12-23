@@ -9,13 +9,7 @@ const ACTIVITY_SCORES = {
 };
 const ACTIVITY_TYPES = Object.keys(ACTIVITY_SCORES).sort((a, b) => b.length - a.length);
 
-export const config = { api: { bodyParser: false } };
 
-async function readRawBody(req) {
-  const chunks = [];
-  for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  return Buffer.concat(chunks);
-}
 
 function taipeiDate(date = new Date()) {
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
@@ -244,23 +238,28 @@ async function handlePostbackEvent(event, supabase) {
   return lineReply(event.replyToken, textMessage(`✅ 已建立 ${payload.activity_date} ${payload.start_time} 的「${payload.activity_type}｜${payload.client_name}」${payload.duration > 1 ? `，共 ${payload.duration} 小時` : ''}。\n\n339 已更新；個人行事曆訂閱會在下次同步時讀取此行程。`));
 }
 
-export default async function handler(req, res) {
-  if (req.method === 'GET') return res.status(200).send('鎔安組 LINE Bot 正常運作中！');
-  if (req.method !== 'POST') return res.status(405).send('Method Not Allowed');
+export default {
+  async fetch(request) {
+  if (request.method === 'GET') return new Response('鎔安組 LINE Bot 正常運作中！', { status: 200 });
+  if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
 
   const channelSecret = process.env.LINE_CHANNEL_SECRET;
-  if (!channelSecret) return res.status(500).send('LINE_CHANNEL_SECRET is not configured');
-  const rawBody = await readRawBody(req);
-  if (channelSecret) {
-    const signature = req.headers['x-line-signature'];
-    if (!rawBody || !signature) return res.status(400).send('Missing LINE signature');
-    const expected = createHmac('sha256', channelSecret).update(rawBody).digest('base64');
-    const a = Buffer.from(expected); const b = Buffer.from(signature);
-    if (a.length !== b.length || !timingSafeEqual(a, b)) return res.status(401).send('Invalid LINE signature');
-  }
+  if (!channelSecret) return new Response('LINE_CHANNEL_SECRET is not configured', { status: 500 });
+
+  let rawBody;
+  try { rawBody = Buffer.from(await request.arrayBuffer()); }
+  catch { return new Response('Unable to read request body', { status: 400 }); }
+
+  const signature = request.headers.get('x-line-signature');
+  if (!signature) return new Response('Missing LINE signature', { status: 400 });
+  const expected = createHmac('sha256', channelSecret).update(rawBody).digest('base64');
+  const a = Buffer.from(expected); const b = Buffer.from(signature);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return new Response('Invalid LINE signature', { status: 401 });
 
   let body;
-  try { body = JSON.parse(rawBody.toString('utf8')); } catch { return res.status(400).send('Invalid JSON body'); }
+  try { body = JSON.parse(rawBody.toString('utf8')); }
+  catch { return new Response('Invalid JSON body', { status: 400 }); }
+
   const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
   try {
     for (const event of body?.events || []) {
@@ -272,10 +271,10 @@ export default async function handler(req, res) {
         if (event.replyToken) await lineReply(event.replyToken, textMessage('處理時發生問題，資料沒有確認完成。請稍後重試；若 339 已更新，請先查看今日行程避免重複建立。'));
       }
     }
-    return res.status(200).send('OK');
+    return new Response('OK', { status: 200 });
   } catch (error) {
     console.error('LINE webhook failed:', error);
-    return res.status(500).send('Server Error');
+    return new Response('Server Error', { status: 500 });
   }
-}
-
+  }
+};
