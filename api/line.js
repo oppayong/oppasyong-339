@@ -36,19 +36,39 @@ function verifyAction(data, signature) {
   if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
   try { return JSON.parse(inflateRawSync(Buffer.from(data, 'base64url')).toString('utf8')); } catch { return null; }
 }
-async function lineReply(replyToken, messages) {
-  const list = Array.isArray(messages) ? messages : [messages];
-  const response = await fetch('https://api.line.me/v2/bot/message/reply', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.LINE_ACCESS_TOKEN}` },
-    body: JSON.stringify({ replyToken, messages: list.slice(0, 5) })
-  });
-  if (!response.ok) console.error('LINE reply failed:', response.status, await response.text());
+async function sendLine(path, payload) {
+  const token = (process.env.LINE_ACCESS_TOKEN || process.env.LINE_CHANNEL_ACCESS_TOKEN || '').trim();
+  if (!token) {
+    console.error('339 missing LINE_ACCESS_TOKEN');
+    return false;
+  }
+  try {
+    const response = await fetch('https://api.line.me/v2/bot/' + path, {
+      method: 'POST', signal: AbortSignal.timeout(path === 'chat/markAsRead' ? 2500 : 8000),
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify(payload)
+    });
+    const info = { status: response.status, requestId: response.headers.get('x-line-request-id') };
+    if (!response.ok) {
+      const problem = await response.json().catch(() => null);
+      console.error('339 ' + path, info, problem?.details?.map?.(d => d.property),
+        problem?.message === 'Invalid reply token' ? 'invalid reply token' : 'rejected');
+    } else console.info('339 ' + path, info);
+    return response.ok;
+  } catch (e) {
+    console.error('339 ' + path, e.name);
+    return false;
+  }
 }
+function lineReply(replyToken, messages) {
+  return sendLine('message/reply', { replyToken, messages: [messages].flat().slice(0, 5) });
+}
+
 function textMessage(text) { return { type: 'text', text: String(text).slice(0, 5000) }; }
 function confirmCard(activity) {
   const action = signedAction({ ...activity, exp: Date.now() + 10 * 60 * 1000 });
   const data = `a=schedule_confirm&d=${action.data}&s=${action.sig}`;
+  if (data.length > 300) return textMessage('行程內容太長，請縮短備註後再傳一次。');
   return {
     type: 'template', altText: `確認建立 ${activity.client_name} 的 339 行程`,
     template: {
@@ -138,7 +158,7 @@ async function findConflicts(supabase, empId, activity) {
   const lastHour = Number(activity.start_time.slice(0, 2)) + activity.duration - 1;
   const starts = Array.from({ length: activity.duration }, (_, i) => `${String(Number(activity.start_time.slice(0, 2)) + i).padStart(2, '0')}:00`);
   const { data, error } = await supabase.from('team_activities').select('start_time, activity_type, client_name').eq('emp_id', empId).eq('activity_date', activity.activity_date).in('start_time', starts);
-  if (error) throw new Error(error.message);
+  if (error) throw error;
   return { conflict: data?.[0] || null, starts, lastHour };
 }
 function nextAvailableTimes(occupied, duration) {
@@ -152,7 +172,7 @@ function nextAvailableTimes(occupied, duration) {
 }
 async function getLinkedUser(supabase, lineUserId) {
   const { data, error } = await supabase.from('team_users').select('emp_id, name, role, is_active').eq('line_user_id', lineUserId).maybeSingle();
-  if (error) throw new Error(error.message);
+  if (error) throw error;
   if (!data || data.is_active === false) return null;
   return data;
 }
@@ -165,7 +185,8 @@ async function handleTextEvent(event, supabase) {
     const parts = message.split(/\s+/);
     if (parts.length < 3) return lineReply(event.replyToken, textMessage('綁定格式：綁定 員編 密碼。建議完成綁定後刪除這則訊息。'));
     const [, empId, password] = parts;
-    const { data: user } = await supabase.from('team_users').select('emp_id, password, name, role, is_active').eq('emp_id', empId).maybeSingle();
+    const { data: user, error: lookupError } = await supabase.from('team_users').select('emp_id, password, name, role, is_active').eq('emp_id', empId).maybeSingle();
+    if (lookupError) throw lookupError;
     let reply = '❌ 員編或密碼錯誤。';
     if (user && user.is_active !== false && user.password === password && user.password !== '000000') {
       const { error } = await supabase.from('team_users').update({ line_user_id: lineUserId }).eq('emp_id', empId);
@@ -181,7 +202,7 @@ async function handleTextEvent(event, supabase) {
   if (/^(?:今日行程|今天行程|我的行程|看行程)$/.test(message)) {
     const date = taipeiDate();
     const { data, error } = await supabase.from('team_activities').select('start_time, activity_type, client_name, notes').eq('emp_id', user.emp_id).eq('activity_date', date).order('start_time', { ascending: true });
-    if (error) throw new Error(error.message);
+    if (error) throw error;
     const rows = (data || []).filter(a => a.activity_type !== '準增員名單');
     const reply = rows.length ? `📅 ${date}｜${user.name} 的 339 行程\n\n${rows.map(a => `${a.start_time}｜${a.activity_type}｜${a.client_name}${a.notes ? `\n　${a.notes}` : ''}`).join('\n\n')}` : `📅 ${date} 目前沒有已登錄的 339 行程。`;
     return lineReply(event.replyToken, textMessage(reply));
@@ -191,7 +212,7 @@ async function handleTextEvent(event, supabase) {
   if (progress) {
     const [, clientName, status] = progress;
     const { error } = await supabase.from('team_activities').insert({ emp_id: user.emp_id, activity_date: taipeiDate(), start_time: '00:00', activity_type: '增員追蹤', client_name: clientName.trim(), notes: status, sales_score: 0, recruit_score: 0 });
-    if (error) throw new Error(error.message);
+    if (error) throw error;
     return lineReply(event.replyToken, textMessage(status === '需要繼續追蹤' ? `✅ 已記錄「${clientName}」進度，之後仍會提醒追蹤。` : `✅ 已記錄「${clientName}」進度並結案。`));
   }
 
@@ -234,47 +255,57 @@ async function handlePostbackEvent(event, supabase) {
     sales_score: salesScore, recruit_score: recruitScore
   }));
   const { error } = await supabase.from('team_activities').insert(rows);
-  if (error) throw new Error(error.message);
+  if (error) throw error;
   return lineReply(event.replyToken, textMessage(`✅ 已建立 ${payload.activity_date} ${payload.start_time} 的「${payload.activity_type}｜${payload.client_name}」${payload.duration > 1 ? `，共 ${payload.duration} 小時` : ''}。\n\n339 已更新；個人行事曆訂閱會在下次同步時讀取此行程。`));
+}
+
+async function processEvent(event) {
+  const { type, message, replyToken, source } = event;
+  console.info('339 event', type, message?.type, event.mode, source?.type, Boolean(replyToken));
+  if (event.mode === 'standby' || source?.type !== 'user' || !replyToken) return;
+  if (type !== 'message' && type !== 'postback') return;
+  const read = type === 'message' && message?.markAsReadToken
+    ? sendLine('chat/markAsRead', { markAsReadToken: message.markAsReadToken }) : null;
+  try {
+    if (type === 'message' && message?.type !== 'text') {
+      return await lineReply(replyToken, textMessage('目前支援文字訊息，請輸入「今日行程」或「幫助」。'));
+    }
+    if (type === 'message' && /^(測試|連線測試|ping)$/i.test(message.text.trim())) {
+      return await lineReply(replyToken, textMessage('339 已收到訊息，LINE 收發正常。輸入「今日行程」可檢查帳號綁定。'));
+    }
+    const db = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
+    if (type === 'message') return await handleTextEvent(event, db);
+    return await handlePostbackEvent(event, db);
+  } catch (e) {
+    console.error('339 processing failed', e.name, e.code);
+    return await lineReply(replyToken, textMessage('339 暫時無法完成操作。請先查詢紀錄，再決定是否重試。'));
+  } finally {
+    await read;
+  }
 }
 
 export default {
   async fetch(request) {
-  if (request.method === 'GET') return new Response('鎔安組 LINE Bot 正常運作中！', { status: 200 });
-  if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
-
-  const channelSecret = process.env.LINE_CHANNEL_SECRET;
-  if (!channelSecret) return new Response('LINE_CHANNEL_SECRET is not configured', { status: 500 });
-
-  let rawBody;
-  try { rawBody = Buffer.from(await request.arrayBuffer()); }
-  catch { return new Response('Unable to read request body', { status: 400 }); }
-
-  const signature = request.headers.get('x-line-signature');
-  if (!signature) return new Response('Missing LINE signature', { status: 400 });
-  const expected = createHmac('sha256', channelSecret).update(rawBody).digest('base64');
-  const a = Buffer.from(expected); const b = Buffer.from(signature);
-  if (a.length !== b.length || !timingSafeEqual(a, b)) return new Response('Invalid LINE signature', { status: 401 });
-
-  let body;
-  try { body = JSON.parse(rawBody.toString('utf8')); }
-  catch { return new Response('Invalid JSON body', { status: 400 }); }
-
-  const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
-  try {
-    for (const event of body?.events || []) {
-      try {
-        if (event.type === 'message' && event.message?.type === 'text') await handleTextEvent(event, supabase);
-        else if (event.type === 'postback') await handlePostbackEvent(event, supabase);
-      } catch (error) {
-        console.error('LINE event failed:', error);
-        if (event.replyToken) await lineReply(event.replyToken, textMessage('處理時發生問題，資料沒有確認完成。請稍後重試；若 339 已更新，請先查看今日行程避免重複建立。'));
-      }
-    }
-    return new Response('OK', { status: 200 });
-  } catch (error) {
-    console.error('LINE webhook failed:', error);
-    return new Response('Server Error', { status: 500 });
-  }
+    if (request.method === 'GET') return new Response('339 LINE v2 | POST required for delivery', { headers: { 'Cache-Control': 'no-store' } });
+    if (request.method !== 'POST') return new Response(null, { status: 405 });
+    const reject = (status, stage) => {
+      console.error('339 webhook', status, stage);
+      return new Response('Webhook rejected', { status });
+    };
+    const secret = process.env.LINE_CHANNEL_SECRET?.trim();
+    if (!secret) return reject(500, 'missing channel secret');
+    const raw = Buffer.from(await request.arrayBuffer());
+    const signature = Buffer.from(request.headers.get('x-line-signature') || '');
+    const expected = Buffer.from(createHmac('sha256', secret).update(raw).digest('base64'));
+    if (signature.length !== expected.length || !timingSafeEqual(signature, expected))
+      return reject(401, 'signature mismatch');
+    let body;
+    try { body = JSON.parse(raw.toString('utf8')); }
+    catch { return reject(400, 'invalid JSON'); }
+    if (!Array.isArray(body?.events)) return reject(400, 'missing events');
+    console.info('339 verified events', body.events.length);
+    // Acknowledge receipt separately from delivery. Replaying a committed write can duplicate it.
+    for (const event of body.events) await processEvent(event);
+    return new Response('OK');
   }
 };
