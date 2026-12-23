@@ -1,4 +1,3 @@
-import { createClient } from '@supabase/supabase-js';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 
@@ -273,6 +272,7 @@ async function processEvent(event) {
     if (type === 'message' && /^(測試|連線測試|ping)$/i.test(message.text.trim())) {
       return await lineReply(replyToken, textMessage('339 已收到訊息，LINE 收發正常。輸入「今日行程」可檢查帳號綁定。'));
     }
+    const { createClient } = await import('@supabase/supabase-js');
     const db = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
     if (type === 'message') return await handleTextEvent(event, db);
     return await handlePostbackEvent(event, db);
@@ -284,17 +284,23 @@ async function processEvent(event) {
   }
 }
 
-export default {
-  async fetch(request) {
-    if (request.method === 'GET') return new Response('339 LINE v2 | POST required for delivery', { headers: { 'Cache-Control': 'no-store' } });
-    if (request.method !== 'POST') return new Response(null, { status: 405 });
+export function GET() {
+  return new Response('339 LINE v3 | POST required for delivery', { headers: { 'Cache-Control': 'no-store' } });
+}
+
+export async function POST(request) {
+  let stage = 'config';
+  console.info('339 v3 POST');
+  try {
     const reject = (status, stage) => {
       console.error('339 webhook', status, stage);
       return new Response('Webhook rejected', { status });
     };
     const secret = process.env.LINE_CHANNEL_SECRET?.trim();
-    if (!secret) return reject(500, 'missing channel secret');
+    if (!secret) return reject(503, 'missing channel secret');
+    stage = 'read body';
     const raw = Buffer.from(await request.arrayBuffer());
+    stage = 'signature';
     const signature = Buffer.from(request.headers.get('x-line-signature') || '');
     const expected = Buffer.from(createHmac('sha256', secret).update(raw).digest('base64'));
     if (signature.length !== expected.length || !timingSafeEqual(signature, expected))
@@ -303,9 +309,17 @@ export default {
     try { body = JSON.parse(raw.toString('utf8')); }
     catch { return reject(400, 'invalid JSON'); }
     if (!Array.isArray(body?.events)) return reject(400, 'missing events');
+    if (body.events.length === 0) {
+      console.info('339 v3 verify OK');
+      return new Response('OK', { status: 200 });
+    }
+    stage = 'events';
     console.info('339 verified events', body.events.length);
     // Acknowledge receipt separately from delivery. Replaying a committed write can duplicate it.
     for (const event of body.events) await processEvent(event);
     return new Response('OK');
+  } catch (error) {
+    console.error('339 v3 failed', stage, error.name, error.code);
+    return new Response('Webhook failed', { status: 500 });
   }
-};
+}
